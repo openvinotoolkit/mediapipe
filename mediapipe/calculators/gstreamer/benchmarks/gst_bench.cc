@@ -71,6 +71,7 @@ struct Config {
   int nireq = 0;  // 0: one request per stream
   int auto_batch_timeout = 0;  // ms, 0: OpenVINO default (1000)
   int queue = 2;  // MediaPipe max_queue_size: frames waiting per stream
+  int decode_queue = 0;  // mpi: QUEUE_DEPTH of the source, 0 = default
   double score_threshold = 0.3;
   double iou_threshold = 0.5;
 
@@ -90,7 +91,8 @@ Config ParseArgs(int argc, char** argv) {
       {"width", &cfg.width},     {"height", &cfg.height},
       {"warmup", &cfg.warmup},   {"frames", &cfg.frames},
       {"streams", &cfg.streams}, {"nireq", &cfg.nireq},
-      {"queue", &cfg.queue}, {"auto_batch_timeout", &cfg.auto_batch_timeout}};
+      {"queue", &cfg.queue}, {"auto_batch_timeout", &cfg.auto_batch_timeout},
+      {"decode_queue", &cfg.decode_queue}};
   std::map<std::string, double*> doubles{
       {"score_threshold", &cfg.score_threshold},
       {"iou_threshold", &cfg.iou_threshold}};
@@ -298,6 +300,7 @@ mediapipe::CalculatorGraphConfig GraphConfig(const Config& cfg) {
       input_side_packet: "width"
       input_side_packet: "height"
       input_side_packet: "max_frames"
+      input_side_packet: "queue_depth"
     )pb";
     remote = absl::StrCat("remote_context: VA va_render_node: \"",
                           cfg.render_node, "\"");
@@ -310,6 +313,7 @@ mediapipe::CalculatorGraphConfig GraphConfig(const Config& cfg) {
         input_side_packet: "WIDTH:width"
         input_side_packet: "HEIGHT:height"
         input_side_packet: "MAX_FRAMES:max_frames"
+        input_side_packet: "QUEUE_DEPTH:queue_depth"
         output_stream: "FRAME:frame"
       }
     )pb";
@@ -422,14 +426,15 @@ void Report(const Config& cfg, const Window& window,
   std::printf(
       "RESULT pipeline=%s model=%s device=%s hint=%s auto_batch=%s "
       "batch_timeout=%d streams=%d nireq=%d "
-      "queue=%d frames=%zu window_s=%.2f fps=%.2f fps_per_stream=%.2f "
+      "queue=%d decode_queue=%d frames=%zu window_s=%.2f fps=%.2f "
+      "fps_per_stream=%.2f "
       "fps_stream_min=%.2f lat_mean_ms=%.3f lat_p50_ms=%.3f lat_p90_ms=%.3f "
       "lat_p99_ms=%.3f cpu_cores=%.2f cpu_ms_per_frame=%.3f "
       "det_per_frame=%.2f\n",
       cfg.pipeline.c_str(), cfg.model.substr(slash + 1).c_str(),
       cfg.device.c_str(), cfg.hint.c_str(), cfg.auto_batch.c_str(),
       cfg.auto_batch_timeout, cfg.streams, cfg.Nireq(),
-      cfg.queue, latency.size(), seconds, frames / seconds,
+      cfg.queue, cfg.decode_queue, latency.size(), seconds, frames / seconds,
       frames / seconds / cfg.streams, min_frames / seconds, Mean(latency),
       Percentile(latency, 50), Percentile(latency, 90),
       Percentile(latency, 99), window.CpuMs() / 1e3 / seconds,
@@ -490,7 +495,8 @@ void Run(const Config& cfg) {
         {"video_path", mediapipe::MakePacket<std::string>(cfg.video)},
         {"width", mediapipe::MakePacket<int>(cfg.width)},
         {"height", mediapipe::MakePacket<int>(cfg.height)},
-        {"max_frames", mediapipe::MakePacket<int64_t>(cfg.Total())}};
+        {"max_frames", mediapipe::MakePacket<int64_t>(cfg.Total())},
+        {"queue_depth", mediapipe::MakePacket<int>(cfg.decode_queue)}};
   }
   for (auto& graph : graphs) Check(graph->StartRun(side_packets));
 

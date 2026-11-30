@@ -4,7 +4,9 @@
 # Env: PIPELINES, MODELS (short names), STREAMS (list), REPS, WARMUP, FRAMES,
 #      DEVICE, RENDER_NODE, HINT, EXTRA (more gst_bench flags), OUT_DIR,
 #      GPU_STAT=1 (sample gpu_stat.sh into <log>.gpu, add gpu_mem_peak_mib
-#      and, with the xe driver, busy_<engine> to the result line).
+#      and, with the xe driver, busy_<engine> to the result line, plus the
+#      mean over the second half of the run of mhz_<gt>, thr_<gt>, cpu_mhz
+#      and pkg_c, see gpu_stat.sh).
 set -uo pipefail
 PIPELINES=${PIPELINES:-"ocv mpi"}
 MODELS=${MODELS:-"yolox_s yolox_x"}
@@ -29,12 +31,18 @@ gpu_summary() {
       split($i, kv, "=")
       if (kv[1] == "gpu_resident_mib" && kv[2] > peak) peak = kv[2]
       if (kv[1] ~ /^(cyc|ref)_/) { if (!(kv[1] in first)) first[kv[1]] = kv[2]; last[kv[1]] = kv[2] }
+      if (kv[1] ~ /^(mhz_|thr_|cpu_mhz$|pkg_c$)/) sample[kv[1], ++count[kv[1]]] = kv[2]
     }
   } END {
     printf " gpu_mem_peak_mib=%d", peak
     for (k in first) if (k ~ /^cyc_/) {
       name = substr(k, 5); span = last["ref_" name] - first["ref_" name]
       if (span > 0 && last[k] > first[k]) printf " busy_%s=%.2f", name, (last[k] - first[k]) / span
+    }
+    for (k in count) {
+      sum = 0; from = int(count[k] / 2) + 1
+      for (i = from; i <= count[k]; i++) sum += sample[k, i]
+      printf " %s=%.2f", k, sum / (count[k] - from + 1)
     }
   }' "$1"
 }
@@ -63,10 +71,11 @@ for model in $MODELS; do
         fi
         wait "$wrapper"
         code=$?
+        ended=$(date +%s)
         [[ -n "$GPU_STAT" ]] && gpu=$(gpu_summary "$log.gpu")
         line=$(grep -m1 '^RESULT' "$log" ||
           echo "RESULT pipeline=$pipeline model=$model.xml streams=$streams FAILED exit=$code")
-        echo "rep=$rep $line$gpu" | tee -a "$results"
+        echo "rep=$rep ended=$ended $line$gpu" | tee -a "$results"
       done
     done
   done
