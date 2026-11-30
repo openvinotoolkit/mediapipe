@@ -69,6 +69,7 @@ struct Config {
   int frames = 1000;
   int streams = 1;
   int nireq = 0;  // 0: one request per stream
+  int auto_batch_timeout = 0;  // ms, 0: OpenVINO default (1000)
   int queue = 2;  // MediaPipe max_queue_size: frames waiting per stream
   double score_threshold = 0.3;
   double iou_threshold = 0.5;
@@ -89,7 +90,7 @@ Config ParseArgs(int argc, char** argv) {
       {"width", &cfg.width},     {"height", &cfg.height},
       {"warmup", &cfg.warmup},   {"frames", &cfg.frames},
       {"streams", &cfg.streams}, {"nireq", &cfg.nireq},
-      {"queue", &cfg.queue}};
+      {"queue", &cfg.queue}, {"auto_batch_timeout", &cfg.auto_batch_timeout}};
   std::map<std::string, double*> doubles{
       {"score_threshold", &cfg.score_threshold},
       {"iou_threshold", &cfg.iou_threshold}};
@@ -333,6 +334,7 @@ mediapipe::CalculatorGraphConfig GraphConfig(const Config& cfg) {
               num_infer_requests: $NIREQ
               plugin_config { key: "PERFORMANCE_HINT" value: "$PERF" }
               plugin_config { key: "ALLOW_AUTO_BATCHING" value: "$AUTOBATCH" }
+              $BATCH_TIMEOUT
             }
           }
         }
@@ -360,6 +362,11 @@ mediapipe::CalculatorGraphConfig GraphConfig(const Config& cfg) {
        {"$NIREQ", std::to_string(cfg.Nireq())},
        {"$PERF", cfg.hint},
        {"$AUTOBATCH", cfg.auto_batch},
+       {"$BATCH_TIMEOUT",
+        cfg.auto_batch_timeout > 0
+            ? absl::StrCat("plugin_config { key: \"AUTO_BATCH_TIMEOUT\" "
+                           "value: \"", cfg.auto_batch_timeout, "\" }")
+            : ""},
        {"$SOURCE", source},
        {"$INPUT", input}});
   return mediapipe::ParseTextProtoOrDie<mediapipe::CalculatorGraphConfig>(text);
@@ -414,14 +421,14 @@ void Report(const Config& cfg, const Window& window,
   const size_t slash = cfg.model.find_last_of('/');
   std::printf(
       "RESULT pipeline=%s model=%s device=%s hint=%s auto_batch=%s "
-      "streams=%d nireq=%d "
+      "batch_timeout=%d streams=%d nireq=%d "
       "queue=%d frames=%zu window_s=%.2f fps=%.2f fps_per_stream=%.2f "
       "fps_stream_min=%.2f lat_mean_ms=%.3f lat_p50_ms=%.3f lat_p90_ms=%.3f "
       "lat_p99_ms=%.3f cpu_cores=%.2f cpu_ms_per_frame=%.3f "
       "det_per_frame=%.2f\n",
       cfg.pipeline.c_str(), cfg.model.substr(slash + 1).c_str(),
       cfg.device.c_str(), cfg.hint.c_str(), cfg.auto_batch.c_str(),
-      cfg.streams, cfg.Nireq(),
+      cfg.auto_batch_timeout, cfg.streams, cfg.Nireq(),
       cfg.queue, latency.size(), seconds, frames / seconds,
       frames / seconds / cfg.streams, min_frames / seconds, Mean(latency),
       Percentile(latency, 50), Percentile(latency, 90),

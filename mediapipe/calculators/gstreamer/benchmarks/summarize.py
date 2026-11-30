@@ -8,7 +8,7 @@ import re
 import statistics as st
 import sys
 
-KEY = ("model", "pipeline", "streams", "nireq", "hint", "auto_batch", "queue")
+KEY = ("model", "pipeline", "streams", "nireq", "hint", "auto_batch", "batch_timeout", "queue")
 
 rows = collections.OrderedDict()
 for path in sys.argv[1:]:
