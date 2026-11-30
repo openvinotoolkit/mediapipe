@@ -47,6 +47,7 @@ constexpr char kFullWidthTag[] = "FULL_WIDTH";
 constexpr char kFullHeightTag[] = "FULL_HEIGHT";
 constexpr char kFullNativeSurfaceTag[] = "FULL_NATIVE_SURFACE";
 constexpr char kMaxFramesTag[] = "MAX_FRAMES";
+constexpr char kQueueDepthTag[] = "QUEUE_DEPTH";
 constexpr char kFrameTag[] = "FRAME";
 constexpr char kFrameInferTag[] = "FRAME_INFER";
 constexpr char kFrameFullTag[] = "FRAME_FULL";
@@ -99,6 +100,10 @@ struct VideoStream {
 //                         (0 = source resolution).
 //   FULL_NATIVE_SURFACE - bool (optional).
 //   MAX_FRAMES          - int or int64 (optional), 0 = whole stream.
+//   QUEUE_DEPTH         - int (optional), file mode only: how many frames
+//                         the decoder may run ahead of the graph. Each one
+//                         holds a GPU surface. 0 = default
+//                         (IMP_VIDEO_DEFAULT_QUEUE_DEPTH).
 //
 //   node {
 //     calculator: "GstVideoSourceCalculator"
@@ -138,6 +143,9 @@ class GstVideoSourceCalculator : public CalculatorBase {
     }
     if (cc->InputSidePackets().HasTag(kMaxFramesTag)) {
       cc->InputSidePackets().Tag(kMaxFramesTag).SetOneOf<int, int64_t>();
+    }
+    if (cc->InputSidePackets().HasTag(kQueueDepthTag)) {
+      cc->InputSidePackets().Tag(kQueueDepthTag).Set<int>();
     }
     for (const char* tag : {kFrameTag, kFrameInferTag, kFrameFullTag}) {
       if (cc->Outputs().HasTag(tag)) {
@@ -199,6 +207,14 @@ class GstVideoSourceCalculator : public CalculatorBase {
       const Packet& limit = side.Tag(kMaxFramesTag);
       max_frames_ = limit.ValidateAsType<int64_t>().ok() ? limit.Get<int64_t>()
                                                          : limit.Get<int>();
+    }
+    if (side.HasTag(kQueueDepthTag)) {
+      const int depth = side.Tag(kQueueDepthTag).Get<int>();
+      if (depth < 0) {
+        return absl::InvalidArgumentError(
+            "GstVideoSourceCalculator: QUEUE_DEPTH must not be negative");
+      }
+      queue_depth_ = static_cast<uint32_t>(depth);
     }
 
     emit_frame_ = cc->Outputs().HasTag(kFrameTag);
@@ -360,6 +376,7 @@ class GstVideoSourceCalculator : public CalculatorBase {
     imp_video_decode_opts_t options{};
     options.branches = branches;
     options.branch_count = branch_count;
+    options.queue_depth = queue_depth_;
     options.output_memory =
         native_surface ? IMP_VIDEO_MEMORY_NATIVE : IMP_VIDEO_MEMORY_SYSTEM;
     imp_status_t status =
@@ -462,6 +479,7 @@ class GstVideoSourceCalculator : public CalculatorBase {
   int full_height_ = 0;
   bool full_native_surface_ = false;
   int64_t max_frames_ = 0;
+  uint32_t queue_depth_ = 0;
   int64_t frame_index_ = 0;
   bool use_d3d11_ = false;
   bool emit_frame_ = false;

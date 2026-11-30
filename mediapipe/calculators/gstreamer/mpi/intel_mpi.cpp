@@ -533,29 +533,24 @@ imp_status_t imp_video_open(imp_video_stream_t** stream,
     // Build GStreamer pipeline string
     std::string pipeline_str;
 
-    // Queue params differ for file vs camera
-    std::string queue_file = "queue max-size-buffers=0 max-size-time=0 max-size-bytes=0";
+    // Queue params differ for file vs camera. File mode is bounded so that the
+    // decoder waits for the consumer instead of decoding the whole file ahead.
+    uint32_t file_queue_depth = IMP_VIDEO_DEFAULT_QUEUE_DEPTH;
+    if (opts && opts->sync_appsink) {
+        file_queue_depth = 1;
+    }
+    if (opts && opts->queue_depth > 0) {
+        file_queue_depth = opts->queue_depth;
+    }
+    const std::string file_depth = std::to_string(file_queue_depth);
+    std::string queue_file = "queue max-size-buffers=" + file_depth +
+                             " max-size-time=0 max-size-bytes=0 leaky=no";
     std::string queue_cam = "queue max-size-buffers=2 leaky=downstream";
-    std::string appsink_file = "emit-signals=false sync=false max-buffers=0 drop=false";
+    std::string appsink_file = "emit-signals=false sync=false max-buffers=" +
+                               file_depth + " drop=false";
     std::string appsink_cam = "emit-signals=false sync=false max-buffers=2 drop=true";
     std::string queue_str = is_file ? queue_file : queue_cam;
     std::string sink_props = is_file ? appsink_file : appsink_cam;
-
-    // Audit mode: force single-buffer, synchronous appsink (disable GStreamer
-    // pre-buffering to isolate the effect of pipeline parallelism).
-    if (is_file && opts && opts->sync_appsink) {
-        queue_str = "queue max-size-buffers=1 max-size-time=0 max-size-bytes=0 leaky=no";
-        sink_props = "emit-signals=false sync=false max-buffers=1 drop=false";
-    }
-
-    // Audit mode: arbitrary bounded queue depth (overrides sync_appsink).
-    if (is_file && opts && opts->queue_depth > 0) {
-        uint32_t d = opts->queue_depth;
-        queue_str = "queue max-size-buffers=" + std::to_string(d) +
-                    " max-size-time=0 max-size-bytes=0 leaky=no";
-        sink_props = "emit-signals=false sync=false max-buffers=" +
-                     std::to_string(d) + " drop=false";
-    }
 
     // Common D3D11 NV12 conversion tail: upload to D3D11, convert/scale to the
     // requested source resolution as an NV12 texture on the injected device.

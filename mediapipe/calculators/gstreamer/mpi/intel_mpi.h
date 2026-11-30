@@ -342,6 +342,9 @@ typedef struct {
     imp_video_memory_mode_t output_memory;  // DEFAULT inherits the stream output_memory
 } imp_video_branch_t;
 
+// File mode: decoded frames kept ahead of the reader when queue_depth is 0.
+#define IMP_VIDEO_DEFAULT_QUEUE_DEPTH 4
+
 /**
  * Video stream configuration
  * 
@@ -359,7 +362,7 @@ typedef struct {
     const imp_video_branch_t* branches;  // Array of output branches (NULL = single branch at source res) // TODO FIXME do we need more than one?
     uint32_t branch_count;              // Number of branches (0 = single branch at source res)
     bool sync_appsink;                  // If true (file mode): force single-buffer queue+appsink (disable pre-buffering)
-    uint32_t queue_depth;               // If nonzero (file mode): bound queue + appsink max-buffers to N (overrides sync_appsink)
+    uint32_t queue_depth;               // File mode: bound queue + appsink max-buffers to N (overrides sync_appsink); 0 = IMP_VIDEO_DEFAULT_QUEUE_DEPTH
     // SYSTEM (or DEFAULT, the default) produces host NV12 (IMP_MEM_SYSTEM).
     // NATIVE keeps frames in the platform backend: IMP_MEM_VA_SURFACE on Linux
     // and IMP_MEM_D3D11_SURFACE on Windows. The backend-specific getters expose

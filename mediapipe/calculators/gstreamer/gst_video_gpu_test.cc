@@ -273,6 +273,53 @@ TEST_F(GstVideoGpuTest, FramesOutliveTheGraph) {
   frames.clear();
 }
 
+class GstVideoGpuQueueDepthTest : public GstVideoGpuTest {
+ protected:
+  static absl::Status Run(int queue_depth, std::vector<Packet>* frames) {
+    auto config = ParseTextProtoOrDie<CalculatorGraphConfig>(absl::StrCat(
+        SessionNode(), R"pb(
+          input_side_packet: "video_path"
+          input_side_packet: "width"
+          input_side_packet: "height"
+          input_side_packet: "max_frames"
+          input_side_packet: "queue_depth"
+          node {
+            calculator: "GstVideoSourceCalculator"
+            input_side_packet: "SESSION:session"
+            input_side_packet: "VIDEO_PATH:video_path"
+            input_side_packet: "WIDTH:width"
+            input_side_packet: "HEIGHT:height"
+            input_side_packet: "MAX_FRAMES:max_frames"
+            input_side_packet: "QUEUE_DEPTH:queue_depth"
+            output_stream: "FRAME:frame"
+          }
+        )pb"));
+    tool::AddVectorSink("frame", &config, frames);
+    std::map<std::string, Packet> side_packets = SourceSidePackets();
+    side_packets["queue_depth"] = MakePacket<int>(queue_depth);
+    CalculatorGraph graph;
+    absl::Status status = graph.Initialize(config);
+    if (status.ok()) status = graph.StartRun(side_packets);
+    if (status.ok()) status = graph.WaitUntilDone();
+    return status;
+  }
+};
+
+TEST_F(GstVideoGpuQueueDepthTest, DecodesAllFramesWithAnyDepth) {
+  for (int queue_depth : {0, 1, 16}) {
+    std::vector<Packet> frames;
+    MP_ASSERT_OK(Run(queue_depth, &frames)) << "queue_depth " << queue_depth;
+    EXPECT_EQ(frames.size(), kFrames) << "queue_depth " << queue_depth;
+  }
+}
+
+TEST_F(GstVideoGpuQueueDepthTest, RejectsNegativeDepth) {
+  std::vector<Packet> frames;
+  const absl::Status status = Run(-1, &frames);
+  EXPECT_EQ(status.code(), absl::StatusCode::kInvalidArgument) << status;
+  EXPECT_TRUE(frames.empty());
+}
+
 class GstVideoGpuOverlayTest : public GstVideoGpuTest,
                                public ::testing::WithParamInterface<bool> {};
 
