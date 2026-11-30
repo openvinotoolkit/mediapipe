@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cctype>
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
 #include <string>
 
@@ -50,6 +51,23 @@ constexpr char kFrameTag[] = "FRAME";
 constexpr char kFrameInferTag[] = "FRAME_INFER";
 constexpr char kFrameFullTag[] = "FRAME_FULL";
 constexpr char kCompletionTag[] = "COMPLETION";
+
+// Shared with every emitted frame: closing the pipeline while a frame is
+// still in inference crashes in the VA driver.
+struct VideoStream {
+  VideoStream() = default;
+  VideoStream(const VideoStream&) = delete;
+  VideoStream& operator=(const VideoStream&) = delete;
+  ~VideoStream() {
+    if (stream) imp_video_close(stream);
+    if (ctx) imp_context_destroy(ctx);
+  }
+
+  // Owns the VADisplay/D3D11 device the pipeline decodes on.
+  OpenVINOSessionPtr session;
+  imp_context_t* ctx = nullptr;
+  imp_video_stream_t* stream = nullptr;
+};
 
 }  // namespace
 
@@ -207,12 +225,11 @@ class GstVideoSourceCalculator : public CalculatorBase {
       branches[1].output_memory = full_native_surface_
                                       ? IMP_VIDEO_MEMORY_DEFAULT
                                       : IMP_VIDEO_MEMORY_SYSTEM;
-      ABSL_RETURN_IF_ERROR(OpenStream(&infer_ctx_, &infer_stream_, full_width_,
-                                    full_height_, /*native_surface=*/true,
-                                    &pending_infer_, IMP_MEM_D3D11_SURFACE,
-                                    branches, 2));
+      ABSL_RETURN_IF_ERROR(OpenStream(&infer_, full_width_, full_height_,
+                                    /*native_surface=*/true, &pending_infer_,
+                                    IMP_MEM_D3D11_SURFACE, branches, 2));
       shared_camera_stream_ = true;
-      if (imp_video_read_frame(&pending_full_, infer_stream_, 1) != IMP_OK ||
+      if (imp_video_read_frame(&pending_full_, infer_->stream, 1) != IMP_OK ||
           !pending_full_) {
         return absl::InternalError("first camera overlay frame read failed");
       }
@@ -222,14 +239,14 @@ class GstVideoSourceCalculator : public CalculatorBase {
     const imp_tensor_memory_type_t native_memory =
         use_d3d11_ ? IMP_MEM_D3D11_SURFACE : IMP_MEM_VA_SURFACE;
     if (emit_frame_ || emit_infer_) {
-      ABSL_RETURN_IF_ERROR(OpenStream(&infer_ctx_, &infer_stream_, width_,
-                                    height_, /*native_surface=*/true,
-                                    &pending_infer_, native_memory));
+      ABSL_RETURN_IF_ERROR(OpenStream(&infer_, width_, height_,
+                                    /*native_surface=*/true, &pending_infer_,
+                                    native_memory));
     }
     if (emit_full_) {
       ABSL_RETURN_IF_ERROR(OpenStream(
-          &full_ctx_, &full_stream_, full_width_, full_height_,
-          full_native_surface_, &pending_full_,
+          &full_, full_width_, full_height_, full_native_surface_,
+          &pending_full_,
           full_native_surface_ ? native_memory : IMP_MEM_SYSTEM));
     }
     return absl::OkStatus();
@@ -250,13 +267,14 @@ class GstVideoSourceCalculator : public CalculatorBase {
     imp_tensor_t* infer_tensor = nullptr;
     imp_tensor_t* full_tensor = nullptr;
     if (emit_frame_ || emit_infer_) {
-      infer_tensor = NextFrame(infer_stream_, &pending_infer_);
+      infer_tensor = NextFrame(infer_->stream, &pending_infer_);
       if (!infer_tensor) return tool::StatusStop();
     }
+    const std::shared_ptr<VideoStream>& full_owner =
+        shared_camera_stream_ ? infer_ : full_;
     if (emit_full_) {
-      full_tensor =
-          NextFrame(shared_camera_stream_ ? infer_stream_ : full_stream_,
-                    &pending_full_, shared_camera_stream_ ? 1 : 0);
+      full_tensor = NextFrame(full_owner->stream, &pending_full_,
+                              shared_camera_stream_ ? 1 : 0);
       if (!full_tensor) {
         if (infer_tensor) imp_tensor_release(infer_tensor);
         return tool::StatusStop();
@@ -265,15 +283,16 @@ class GstVideoSourceCalculator : public CalculatorBase {
 
     const Timestamp timestamp(frame_index_);
     if (infer_tensor) {
-      auto packet = MakeSurfacePacket(infer_tensor);
+      auto packet = MakeSurfacePacket(infer_tensor, infer_);
       RET_CHECK(packet) << "GstVideoSourceCalculator: surface frame failed";
       cc->Outputs()
           .Tag(emit_frame_ ? kFrameTag : kFrameInferTag)
           .Add(packet.release(), timestamp);
     }
     if (full_tensor) {
-      auto packet = full_native_surface_ ? MakeSurfacePacket(full_tensor)
-                                         : MakeHostNv12Packet(full_tensor);
+      auto packet = full_native_surface_
+                        ? MakeSurfacePacket(full_tensor, full_owner)
+                        : MakeHostNv12Packet(full_tensor, full_owner);
       RET_CHECK(packet) << "GstVideoSourceCalculator: full frame failed";
       cc->Outputs().Tag(kFrameFullTag).Add(packet.release(), timestamp);
     }
@@ -282,8 +301,12 @@ class GstVideoSourceCalculator : public CalculatorBase {
   }
 
   absl::Status Close(CalculatorContext* cc) override {
-    ReleaseStream(&infer_ctx_, &infer_stream_, &pending_infer_);
-    ReleaseStream(&full_ctx_, &full_stream_, &pending_full_);
+    for (imp_tensor_t** pending : {&pending_infer_, &pending_full_}) {
+      if (*pending) imp_tensor_release(*pending);
+      *pending = nullptr;
+    }
+    infer_.reset();
+    full_.reset();
     return absl::OkStatus();
   }
 
@@ -297,6 +320,7 @@ class GstVideoSourceCalculator : public CalculatorBase {
     if (session->remote_device_type == RemoteDeviceType::kNone) {
       return absl::OkStatus();
     }
+    session_ = session;
     if (use_d3d11_) {
       RET_CHECK(session->remote_device_type == RemoteDeviceType::kD3D11)
           << "SESSION remote_context must be D3D11 on Windows";
@@ -309,13 +333,15 @@ class GstVideoSourceCalculator : public CalculatorBase {
     return absl::OkStatus();
   }
 
-  absl::Status OpenStream(imp_context_t** ctx, imp_video_stream_t** stream,
-                          int w, int h, bool native_surface,
-                          imp_tensor_t** pending,
+  absl::Status OpenStream(std::shared_ptr<VideoStream>* out, int w, int h,
+                          bool native_surface, imp_tensor_t** pending,
                           imp_tensor_memory_type_t expected_first,
                           const imp_video_branch_t* branches = nullptr,
                           uint32_t branch_count = 0) {
-    if (imp_context_create(ctx, nullptr) != IMP_OK) {
+    auto video = std::make_shared<VideoStream>();
+    video->session = session_;
+    *out = video;
+    if (imp_context_create(&video->ctx, nullptr) != IMP_OK) {
       return absl::InternalError("imp_context_create failed");
     }
     imp_video_source_t* src = nullptr;
@@ -336,13 +362,14 @@ class GstVideoSourceCalculator : public CalculatorBase {
     options.branch_count = branch_count;
     options.output_memory =
         native_surface ? IMP_VIDEO_MEMORY_NATIVE : IMP_VIDEO_MEMORY_SYSTEM;
-    imp_status_t status = imp_video_open(stream, src, *ctx, &options);
+    imp_status_t status =
+        imp_video_open(&video->stream, src, video->ctx, &options);
     imp_video_source_destroy(src);
     if (status != IMP_OK) {
-      return absl::InternalError(
-          absl::StrCat("imp_video_open failed: ", imp_context_get_error(*ctx)));
+      return absl::InternalError(absl::StrCat(
+          "imp_video_open failed: ", imp_context_get_error(video->ctx)));
     }
-    status = imp_video_read_frame(pending, *stream, 0);
+    status = imp_video_read_frame(pending, video->stream, 0);
     if (status != IMP_OK || !*pending) {
       return absl::InternalError("first frame read failed");
     }
@@ -364,8 +391,17 @@ class GstVideoSourceCalculator : public CalculatorBase {
     return tensor;
   }
 
+  // Releases the frame first, then the stream reference held by the deleter.
+  static std::shared_ptr<imp_tensor_t> FrameOwner(
+      imp_tensor_t* tensor, std::shared_ptr<VideoStream> video) {
+    return std::shared_ptr<imp_tensor_t>(
+        tensor, [video = std::move(video)](imp_tensor_t* frame) {
+          imp_tensor_release(frame);
+        });
+  }
+
   std::unique_ptr<GstVideoFramePacket> MakeSurfacePacket(
-      imp_tensor_t* tensor) {
+      imp_tensor_t* tensor, const std::shared_ptr<VideoStream>& video) {
     auto packet = std::make_unique<GstVideoFramePacket>();
     int width = 0;
     int height = 0;
@@ -393,12 +429,12 @@ class GstVideoSourceCalculator : public CalculatorBase {
     }
     packet->width = width;
     packet->height = height;
-    packet->owner = std::shared_ptr<imp_tensor_t>(tensor, imp_tensor_release);
+    packet->owner = FrameOwner(tensor, video);
     return packet;
   }
 
   std::unique_ptr<GstVideoFramePacket> MakeHostNv12Packet(
-      imp_tensor_t* tensor) {
+      imp_tensor_t* tensor, const std::shared_ptr<VideoStream>& video) {
     const uint8_t* y = nullptr;
     const uint8_t* uv = nullptr;
     int width = 0;
@@ -412,26 +448,11 @@ class GstVideoSourceCalculator : public CalculatorBase {
     packet->resource = CpuNv12Frame{y, uv, width, width};
     packet->width = width;
     packet->height = height;
-    packet->owner = std::shared_ptr<imp_tensor_t>(tensor, imp_tensor_release);
+    packet->owner = FrameOwner(tensor, video);
     return packet;
   }
 
-  static void ReleaseStream(imp_context_t** ctx, imp_video_stream_t** stream,
-                            imp_tensor_t** pending) {
-    if (*pending) {
-      imp_tensor_release(*pending);
-      *pending = nullptr;
-    }
-    if (*stream) {
-      imp_video_close(*stream);
-      *stream = nullptr;
-    }
-    if (*ctx) {
-      imp_context_destroy(*ctx);
-      *ctx = nullptr;
-    }
-  }
-
+  OpenVINOSessionPtr session_;
   std::string source_uri_;
   std::string camera_device_;
   imp_source_type_t source_type_ = IMP_SOURCE_FILE;
@@ -448,12 +469,10 @@ class GstVideoSourceCalculator : public CalculatorBase {
   bool emit_full_ = false;
   bool shared_camera_stream_ = false;
 
-  imp_context_t* infer_ctx_ = nullptr;
-  imp_video_stream_t* infer_stream_ = nullptr;
+  std::shared_ptr<VideoStream> infer_;
   imp_tensor_t* pending_infer_ = nullptr;
 
-  imp_context_t* full_ctx_ = nullptr;
-  imp_video_stream_t* full_stream_ = nullptr;
+  std::shared_ptr<VideoStream> full_;
   imp_tensor_t* pending_full_ = nullptr;
 };
 

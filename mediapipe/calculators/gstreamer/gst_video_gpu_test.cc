@@ -235,6 +235,44 @@ TEST_F(GstVideoGpuTest, InfersOnDecodedSurfaces) {
   }
 }
 
+TEST_F(GstVideoGpuTest, FramesOutliveTheGraph) {
+  std::vector<Packet> frames;
+  {
+    auto config = ParseTextProtoOrDie<CalculatorGraphConfig>(absl::StrCat(
+        SessionNode(), R"pb(
+          input_side_packet: "video_path"
+          input_side_packet: "width"
+          input_side_packet: "height"
+          input_side_packet: "max_frames"
+          node {
+            calculator: "GstVideoSourceCalculator"
+            input_side_packet: "SESSION:session"
+            input_side_packet: "VIDEO_PATH:video_path"
+            input_side_packet: "WIDTH:width"
+            input_side_packet: "HEIGHT:height"
+            input_side_packet: "MAX_FRAMES:max_frames"
+            output_stream: "FRAME:frame"
+          }
+        )pb"));
+    tool::AddVectorSink("frame", &config, &frames);
+    CalculatorGraph graph;
+    MP_ASSERT_OK(graph.Initialize(config));
+    MP_ASSERT_OK(graph.StartRun(SourceSidePackets()));
+    MP_ASSERT_OK(graph.WaitUntilDone());
+  }
+
+  // The source is closed and the graph is gone: the frames keep their
+  // pipeline and display alive and must release them without crashing.
+  ASSERT_EQ(frames.size(), kFrames);
+  for (const Packet& packet : frames) {
+    const auto& frame = packet.Get<GstVideoFramePacket>();
+    EXPECT_EQ(frame.width, kModelWidth);
+    EXPECT_EQ(frame.height, kModelHeight);
+    EXPECT_NE(frame.owner, nullptr);
+  }
+  frames.clear();
+}
+
 class GstVideoGpuOverlayTest : public GstVideoGpuTest,
                                public ::testing::WithParamInterface<bool> {};
 

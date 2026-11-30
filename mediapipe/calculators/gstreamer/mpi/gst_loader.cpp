@@ -597,9 +597,10 @@ imp_status_t linux_video_open(imp_video_stream_t** stream,
         resolved.push_back({src_w, src_h, "default"});
     }
 
-    // appsink properties
+    // appsink properties. File mode is bounded so that the decoder waits for
+    // the consumer instead of decoding the whole file into GPU memory.
     std::string sink_props = is_file
-                                 ? "emit-signals=false sync=false max-buffers=0 drop=false"
+                                 ? "emit-signals=false sync=false max-buffers=4 drop=false"
                                  : "emit-signals=false sync=false max-buffers=2 drop=true";
 
     if (is_file && opts && opts->sync_appsink) {
